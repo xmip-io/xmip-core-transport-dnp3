@@ -3,7 +3,7 @@ name = "xmip-core-transport-dnp3"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-dnp3"
+repository = "https://github.com/xmip-io/xmip-core-transport-dnp3"
 description = "DNP3 transport: one application fragment is one Stream, reassembled from its link frames and transport segments; a Location listens as the outstation or connects as the master. IEEE 1815 over TCP. A xmip-core-transport technology."
 publish.workspace = true
 
