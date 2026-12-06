@@ -1,33 +1,40 @@
 # xmip-core-transport-dnp3
 
-DNP3 transport: one application fragment is one Stream, reassembled from its link frames and transport segments; a Location listens as the outstation or connects as the master. IEEE 1815 over TCP. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
+DNP3 (Distributed Network Protocol 3, IEEE 1815) over TCP (Transmission Control Protocol): one application fragment is one Stream, reassembled from the link frames and transport segments that carried it. A Receive Location listens as the outstation and hands each fragment up; a Send Location connects as the master and sends one. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
-A Receive Location keeps its listener, bound as its transport is opened (`Configured::listening`; on its first receive until 2026-11-16) (`transport::serving::Serving`): a peer that connects between two receives is queued and taken by the next, where until 2026-09-27 each receive bound a listener of its own and a peer between receives was refused.
+A Receive Location binds its listener as its transport is opened and keeps it (`Configured::listening`, `transport::serving::Serving`): a master that connects between two receives is queued for the next, and each master's connection stays open between its fragments, the next fragment taken from whichever master sends first. The origin URI carries what the link knew: `dnp3://<peer>/<master's link address>?destination=<outstation's link address>&seq=<transport sequence>`.
+
+A Send Location keeps one connection per outstation (`transport::Pool`), its link states reset once, and gathers the whole body before it sends, since one fragment carries it.
 
 ## Acknowledgement
 
-The master is answered after the whole receive cycle. It sends a fragment's
-last segment as confirmed user data, after a reset of link states once per
-connection, and waits for the link's answer, a secondary function code of IEEE
-1815-2012 chapter 9: Accepted answers ACK; Refused answers NOT_SUPPORTED
-(function 15), the link layer's one permanent answer, which fails the master's
-send as permanent so it does not send the fragment again; Failed answers NACK,
-which fails the master's send as retryable so it sends the fragment again. A master that sends unconfirmed user data waits for nothing:
-such a fragment is at-most-once. A confirmed fragment let go without a
-verdict shuts its connection (`transport::answer::Answer`), so the master is
-not left waiting and sends it again. Each fragment arrives whole, and a
-Receive Location keeps the masters' connections open between their fragments
-(`transport::serving::Serving`), taking the next fragment from whichever sends
-first; until 2026-10-02 a receive read one master's fragments until it closed.
-The confirmed last segment adds one link round trip per fragment, and the
-reset one per connection. A Send Location keeps its connection to each
-outstation (`transport::Pool`), so the reset is once, fragment after fragment,
-and a NACK or `NOT_SUPPORTED` fails the send without letting the connection
-go; until 2026-10-21 every send connected and reset the link of its own.
+The master is answered after the whole receive cycle. It sends a fragment's last segment as confirmed user data and waits for the link's answer, a secondary function code of IEEE 1815-2012 chapter 9:
+
+- Accepted answers ACK (acknowledge).
+- Refused answers `NOT_SUPPORTED` (function 15), the link layer's one permanent answer: the master's send fails as permanent and the fragment is not sent again.
+- Failed answers NACK (negative acknowledge): the master's send fails as retryable and the fragment is sent again.
+
+A fragment let go without a verdict shuts its connection (`transport::answer::Answer`), so the master is not left waiting and sends it again. A master that sends unconfirmed user data waits for nothing: such a fragment is at most once. The confirmed last segment costs one link round trip per fragment, and the reset one per connection. A NACK or `NOT_SUPPORTED` fails a Send Location's send and keeps its connection.
+
+## Security
+
+- **The wire.** In the clear both ways: a Receive Location listens on plain TCP, without the node's guard, and a Send Location connects on plain TCP.
+- **What it presents.** Nothing. A Location naming a `secret` is refused as the node starts.
+- **Not spoken yet.** DNP3's Secure Authentication (IEEE 1815-2012 chapter 7); open problem 278.
+
+## Not built yet
+
+- The serial carrier, through [xmip-core-transport-serial](https://github.com/xmip-io/xmip-core-transport-serial).
 
 ## The declaration
 
-What a Location of this technology is configured with is two `const`s in its `declaration` module, `src/declaration.rs`, beside the code, which `Configured` reads (ADR-0064, amendment 2026-11-26): `declaration::SETTINGS`, `source`, `destination` and `timeout`, and `SCHEMES`, `dnp3`. Built with its `declaration` feature alone (`--no-default-features --features declaration`), the crate is those and nothing more: its code and every crate the code is built on — the estate's codec, for the link layer's CRC — are behind the default feature. So the library the surfaces load carries it without the code, through the gathering crate xmip-core-declaration (open problem 48), and the language server and the desktop suggest and check a DNP3 Location's settings though no node in their process loaded the technology. `test/Declaration.Test.ps1` in the estate holds that the declaration builds nothing the transport capability does not.
+`src/declaration.rs` declares the settings below and the scheme `dnp3`, which `Configured` reads; the crate builds with its `declaration` feature alone, as the capability's guide says: [The declaration](https://github.com/xmip-io/xmip-core-transport/blob/main/doc/adding-a-transport.md#the-declaration). The code alone takes the estate's codec, for the link layer's CRC-16/DNP (cyclic redundancy check).
+
+| setting | side | default | what it sets |
+| --- | --- | --- | --- |
+| `source` | send | required | the master's own link address |
+| `destination` | send | required | the outstation's link address the master writes to |
+| `timeout` | both | optional | how long a peer stalled mid-frame is waited on; unbounded if absent |
 
 ## Verification
 
