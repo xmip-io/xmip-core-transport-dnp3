@@ -72,21 +72,21 @@ impl Master {
             self.fcb = Some(true);
             true
         };
-        let segments = link::segments(fragment, self.sequence);
+        let mut segments = link::segments(fragment, self.sequence);
         self.sequence = link::next_sequence(self.sequence, segments.len());
-        let last = segments.len() - 1;
-        for (at, user_data) in segments.into_iter().enumerate() {
-            if at < last {
-                self.write(CONTROL_MASTER_DATA, user_data)?;
-                continue;
-            }
-            let control = CONTROL_MASTER_CONFIRMED | if fcb { FCB } else { 0 };
-            self.write(control, user_data)?;
-            if let Err(refused) = self.answered("the fragment")? {
-                return Ok(Err(refused));
-            }
-            self.fcb = Some(!fcb);
+        // An empty fragment is one empty segment: there is always a last.
+        let Some(last) = segments.pop() else {
+            return Ok(Ok(()));
+        };
+        for user_data in segments {
+            self.write(CONTROL_MASTER_DATA, user_data)?;
         }
+        let control = CONTROL_MASTER_CONFIRMED | if fcb { FCB } else { 0 };
+        self.write(control, last)?;
+        if let Err(refused) = self.answered("the fragment")? {
+            return Ok(Err(refused));
+        }
+        self.fcb = Some(!fcb);
         Ok(Ok(()))
     }
 

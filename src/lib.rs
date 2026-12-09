@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "reads DNP3 a Party sent: a length or offset that does not fit is refused, never \
+                  a panic; the tests index bytes they wrote themselves"
+    )
+)]
 
 //! Streams that arrive as DNP3 application fragments. One fragment is one
 //! Stream: the link frames and transport segments that carried it are the
@@ -199,6 +208,11 @@ impl Configured for Dnp3Transport {
 
     fn configured(address: &str, settings: &Read) -> Result<Self> {
         // An outstation reads no link address: it takes what a master sends.
+        #[expect(
+            clippy::map_err_ignore,
+            reason = "a TryFromIntError says only that the number did not fit, which the \
+                      message says"
+        )]
         let link = |name: &str| {
             u16::try_from(settings.optional_integer(name).unwrap_or_default())
                 .map_err(|_| protocol_error(format!("a {name} link address over 16 bits")))
@@ -269,6 +283,7 @@ impl Loopback for Dnp3Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use std::io::Write;
     use std::net::TcpStream;
     use transport::payload::edge_payloads;
@@ -408,7 +423,10 @@ mod tests {
         let master = Dnp3Transport::open("0.0.0.0:0", Applies::Send, &given).expect("master");
         assert_eq!((master.source, master.destination), (1, 1024));
         assert_eq!(master.timeout, Some(Duration::from_secs(2)));
-        assert!(Dnp3Transport::open("0.0.0.0:20000", Applies::Receive, &[]).is_ok());
+        assert_matches!(
+            Dnp3Transport::open("0.0.0.0:20000", Applies::Receive, &[]),
+            Ok(_)
+        );
         let given = [("source".to_string(), Given::Integer(1))];
         let Err(refused) = Dnp3Transport::open("0.0.0.0:0", Applies::Send, &given) else {
             panic!("destination is required on a Send Location");
@@ -440,8 +458,8 @@ mod tests {
             loopback.round(b"").expect("one empty segment").bytes,
             [] as [u8; 0]
         );
-        assert!(loopback.ceiling().is_none());
-        assert!(loopback.refuses(&long).is_none());
+        assert_matches!(loopback.ceiling(), None);
+        assert_matches!(loopback.refuses(&long), None);
     }
 
     #[test]
@@ -480,7 +498,7 @@ mod tests {
         assert!(big.origin_uri.ends_with("&seq=1"));
         let empty = accepted(&mut outstation).expect("empty");
         assert_eq!(empty.bytes, [] as [u8; 0]);
-        assert!(accepted(&mut outstation).is_none(), "closed");
+        assert_matches!(accepted(&mut outstation), None, "closed");
         master.join().expect("thread").expect("mastering");
     }
 
