@@ -272,7 +272,7 @@ mod tests {
     use std::io::Write;
     use std::net::TcpStream;
     use transport::payload::edge_payloads;
-    use xcore::settings::{Applies, Given};
+    use xcore::settings::{Applies, Given, given};
 
     #[test]
     fn every_receive_takes_from_the_listener_the_first_bound() {
@@ -399,11 +399,11 @@ mod tests {
 
     #[test]
     fn dnp3_declares_its_settings_and_reads_through_them() {
-        assert_eq!(Dnp3Transport::SETTINGS.problems(), Vec::<String>::new());
+        Dnp3Transport::SETTINGS.assert_sound();
         let given = [
             ("source".to_string(), Given::Integer(1)),
             ("destination".to_string(), Given::Integer(1024)),
-            ("timeout".to_string(), Given::Text("2s".to_string())),
+            given("timeout", "2s"),
         ];
         let master = Dnp3Transport::open("0.0.0.0:0", Applies::Send, &given).expect("master");
         assert_eq!((master.source, master.destination), (1, 1024));
