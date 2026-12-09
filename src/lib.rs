@@ -78,7 +78,7 @@ use transport::{Arrived, Configured, Directions, Taken, Transport};
 use xcore::settings::{Read, Settings};
 
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Dnp3Transport {
     bind: String,
     source: u16,
@@ -160,8 +160,8 @@ impl Transport for Dnp3Transport {
     /// The next fragment from whichever master sends first, on the listener
     /// its open bound and kept, whole. A master that sent it
     /// confirmed waits for the link's answer until the receive cycle has
-    /// ended: ACK on accepted, NACK on refused. One sent unconfirmed is
-    /// at-most-once ([`outstation::AT_MOST_ONCE`]).
+    /// ended: ACK on accepted, `NOT_SUPPORTED` on refused, NACK on failed.
+    /// One sent unconfirmed is at-most-once ([`outstation::AT_MOST_ONCE`]).
     fn receive_up_to(&self, _most: usize) -> Result<Vec<Arrived>> {
         let arrived = self.receiving.next(
             self.timeout,
@@ -212,7 +212,7 @@ impl Configured for Dnp3Transport {
         self
     }
 
-    /// Each callers turn on a Receive Location counted on clock.
+    /// Each caller's turn on a Receive Location counted on clock.
     fn timed_by(mut self, clock: &std::sync::Arc<dyn xcore::Clock>) -> Self {
         self.receiving = self.receiving.timed_by(clock);
         self

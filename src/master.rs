@@ -6,11 +6,10 @@
 //! An answer that refuses a fragment leaves the connection for the next.
 //! Until 2026-10-21 every send connected and reset the link of its own.
 
-use std::io::Write;
 use std::net::TcpStream;
 
 use transport::Pooled;
-use transport::error::{Result, TransportError, classify, protocol_error};
+use transport::error::{Result, TransportError, protocol_error};
 use transport::pool::quiet;
 
 use crate::link::{
@@ -19,6 +18,7 @@ use crate::link::{
 };
 
 /// The master's side of one connection.
+#[derive(Debug)]
 pub struct Master {
     stream: TcpStream,
     source: u16,
@@ -62,13 +62,16 @@ impl Master {
     /// # Errors
     /// Where the outstation went away, or answered with another control.
     pub fn deliver(&mut self, fragment: &[u8]) -> Result<Result<()>> {
-        if self.fcb.is_none() {
+        let fcb = if let Some(fcb) = self.fcb {
+            fcb
+        } else {
             self.write(CONTROL_MASTER_RESET, Vec::new())?;
             if let Err(refused) = self.answered("the reset of link states")? {
                 return Ok(Err(refused));
             }
             self.fcb = Some(true);
-        }
+            true
+        };
         let segments = link::segments(fragment, self.sequence);
         self.sequence = link::next_sequence(self.sequence, segments.len());
         let last = segments.len() - 1;
@@ -77,7 +80,6 @@ impl Master {
                 self.write(CONTROL_MASTER_DATA, user_data)?;
                 continue;
             }
-            let fcb = self.fcb.unwrap_or(true);
             let control = CONTROL_MASTER_CONFIRMED | if fcb { FCB } else { 0 };
             self.write(control, user_data)?;
             if let Err(refused) = self.answered("the fragment")? {
@@ -95,12 +97,7 @@ impl Master {
             source: self.source,
             user_data,
         };
-        self.stream
-            .write_all(&link::encode(&frame)?)
-            .map_err(|e| classify("writing a frame", &e))?;
-        self.stream
-            .flush()
-            .map_err(|e| classify("flushing the frames", &e))
+        link::write(&mut self.stream, &frame)
     }
 
     /// Read the outstation's answer to `what`: ACK, or the refusal NACK

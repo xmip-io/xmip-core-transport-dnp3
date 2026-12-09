@@ -6,7 +6,7 @@ use std::net::{SocketAddr, TcpStream};
 
 use transport::answer::Answer;
 use transport::deadline::Within;
-use transport::error::{Result, classify, protocol_error};
+use transport::error::{Result, protocol_error};
 use transport::serving::{Open, Turn};
 use transport::{Acknowledgement, Arrived, Verdict};
 
@@ -32,6 +32,7 @@ pub struct Fragment {
 }
 
 /// The outstation's side of one connection, each read within its turn.
+#[derive(Debug)]
 pub struct Outstation {
     stream: Within,
     peer: SocketAddr,
@@ -175,7 +176,7 @@ fn answer(stream: &mut impl Write, fragment: &Fragment, verdict: Verdict) -> Res
         source: outstation,
         user_data: Vec::new(),
     };
-    write_frame(stream, &reply)
+    link::write(stream, &reply)
 }
 
 /// Answer the primary `frame` with the secondary `control`.
@@ -186,14 +187,5 @@ fn write_link(stream: &mut impl Write, frame: &Frame, control: u8) -> Result<()>
         source: frame.destination,
         user_data: Vec::new(),
     };
-    write_frame(stream, &reply)
-}
-
-fn write_frame(stream: &mut impl Write, frame: &Frame) -> Result<()> {
-    stream
-        .write_all(&link::encode(frame)?)
-        .map_err(|e| classify("writing the link answer", &e))?;
-    stream
-        .flush()
-        .map_err(|e| classify("flushing the link answer", &e))
+    link::write(stream, &reply)
 }

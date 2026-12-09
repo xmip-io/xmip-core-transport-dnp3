@@ -4,7 +4,7 @@
 //! — and the one-byte transport header that splits an application
 //! fragment across frames. The CRC is CRC-16/DNP, codec's.
 
-use std::io::Read;
+use std::io::{Read, Write};
 
 use codec::crc::CRC_16_DNP;
 use transport::error::{Result, classify, protocol_error};
@@ -91,19 +91,34 @@ pub fn encode(frame: &Frame) -> Result<Vec<u8>> {
     if frame.user_data.len() > MAX_USER_DATA {
         return Err(protocol_error("user data over what one frame carries"));
     }
-    let mut header = Vec::with_capacity(8);
-    header.extend_from_slice(&START);
-    header.push(u8::try_from(5 + frame.user_data.len()).unwrap_or(u8::MAX));
-    header.push(frame.control);
-    header.extend_from_slice(&frame.destination.to_le_bytes());
-    header.extend_from_slice(&frame.source.to_le_bytes());
-    let mut out = header.clone();
-    out.extend_from_slice(&CRC_16_DNP.checksum(&header).to_le_bytes());
+    let blocks = frame.user_data.len().div_ceil(16);
+    let mut out = Vec::with_capacity(10 + frame.user_data.len() + 2 * blocks);
+    out.extend_from_slice(&START);
+    out.push(
+        u8::try_from(5 + frame.user_data.len())
+            .map_err(|_| protocol_error("user data over what one frame carries"))?,
+    );
+    out.push(frame.control);
+    out.extend_from_slice(&frame.destination.to_le_bytes());
+    out.extend_from_slice(&frame.source.to_le_bytes());
+    let header = CRC_16_DNP.checksum(&out);
+    out.extend_from_slice(&header.to_le_bytes());
     for block in frame.user_data.chunks(16) {
         out.extend_from_slice(block);
         out.extend_from_slice(&CRC_16_DNP.checksum(block).to_le_bytes());
     }
     Ok(out)
+}
+
+/// Write `frame` whole and flush it.
+///
+/// # Errors
+/// User data over [`MAX_USER_DATA`], or a peer that went away.
+pub fn write(writer: &mut impl Write, frame: &Frame) -> Result<()> {
+    writer
+        .write_all(&encode(frame)?)
+        .map_err(|e| classify("writing a frame", &e))?;
+    writer.flush().map_err(|e| classify("flushing a frame", &e))
 }
 
 /// Read one frame, or `None` when the peer closed between frames.
@@ -214,7 +229,10 @@ pub fn segments(fragment: &[u8], sequence: u8) -> Vec<Vec<u8>> {
 /// 256th segment and closed every fragment over 63 750 bytes.
 #[must_use]
 pub fn next_sequence(sequence: u8, steps: usize) -> u8 {
-    u8::try_from((usize::from(sequence) + steps) % 64).unwrap_or(0)
+    // The count's low six bits are its remainder by 64; a byte wraps at
+    // 256, a multiple of 64, so the sum's six bits wrap as they should.
+    let steps = steps.to_le_bytes()[0] & 0x3f;
+    sequence.wrapping_add(steps) & 0x3f
 }
 
 #[cfg(test)]
