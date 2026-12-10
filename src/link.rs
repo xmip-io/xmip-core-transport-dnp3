@@ -4,7 +4,7 @@
 //! — and the one-byte transport header that splits an application
 //! fragment across frames. The CRC is CRC-16/DNP, codec's.
 
-use std::io::Read;
+use std::io::{Read, Write};
 
 use codec::crc::CRC_16_DNP;
 use transport::error::{Result, classify, protocol_error};
@@ -13,6 +13,11 @@ use transport::error::{Result, classify, protocol_error};
 pub const START: [u8; 2] = [0x05, 0x64];
 /// The most user data one frame carries.
 pub const MAX_USER_DATA: usize = 250;
+/// The user data one CRC covers.
+const BLOCK: usize = 16;
+/// The most one frame is on the wire: the header and its CRC, then the
+/// user data with a CRC after every block.
+const MAX_FRAME: usize = 10 + MAX_USER_DATA + 2 * MAX_USER_DATA.div_ceil(BLOCK);
 /// The most application fragment one transport segment carries: the user
 /// data less the transport header.
 pub const MAX_SEGMENT: usize = MAX_USER_DATA - 1;
@@ -88,22 +93,37 @@ pub struct Frame {
 /// # Errors
 /// User data over [`MAX_USER_DATA`].
 pub fn encode(frame: &Frame) -> Result<Vec<u8>> {
-    if frame.user_data.len() > MAX_USER_DATA {
-        return Err(protocol_error("user data over what one frame carries"));
-    }
-    let mut header = Vec::with_capacity(8);
-    header.extend_from_slice(&START);
-    header.push(u8::try_from(5 + frame.user_data.len()).unwrap_or(u8::MAX));
-    header.push(frame.control);
-    header.extend_from_slice(&frame.destination.to_le_bytes());
-    header.extend_from_slice(&frame.source.to_le_bytes());
-    let mut out = header.clone();
-    out.extend_from_slice(&CRC_16_DNP.checksum(&header).to_le_bytes());
-    for block in frame.user_data.chunks(16) {
+    let data = frame.user_data.len();
+    // The length counts the control byte, the two addresses and the data.
+    let length = data
+        .checked_add(5)
+        .filter(|_| data <= MAX_USER_DATA)
+        .and_then(|length| u8::try_from(length).ok())
+        .ok_or_else(|| protocol_error("user data over what one frame carries"))?;
+    let mut out = Vec::with_capacity(MAX_FRAME);
+    out.extend_from_slice(&START);
+    out.push(length);
+    out.push(frame.control);
+    out.extend_from_slice(&frame.destination.to_le_bytes());
+    out.extend_from_slice(&frame.source.to_le_bytes());
+    let header = CRC_16_DNP.checksum(&out);
+    out.extend_from_slice(&header.to_le_bytes());
+    for block in frame.user_data.chunks(BLOCK) {
         out.extend_from_slice(block);
         out.extend_from_slice(&CRC_16_DNP.checksum(block).to_le_bytes());
     }
     Ok(out)
+}
+
+/// Write `frame` whole and flush it.
+///
+/// # Errors
+/// User data over [`MAX_USER_DATA`], or a peer that went away.
+pub fn write(writer: &mut impl Write, frame: &Frame) -> Result<()> {
+    writer
+        .write_all(&encode(frame)?)
+        .map_err(|e| classify("writing a frame", &e))?;
+    writer.flush().map_err(|e| classify("flushing a frame", &e))
 }
 
 /// Read one frame, or `None` when the peer closed between frames.
@@ -122,35 +142,40 @@ pub fn read(reader: &mut impl Read) -> Result<Option<Frame>> {
     reader
         .read_exact(&mut header[1..])
         .map_err(|e| classify("reading the link header", &e))?;
-    if header[..2] != START {
+    let [s0, s1, length, control, d0, d1, o0, o1, c0, c1] = header;
+    if [s0, s1] != START {
         return Err(protocol_error("bytes that are not the DNP3 start"));
     }
-    let length = usize::from(header[2]);
-    if length < 5 {
+    let Some(mut remaining) = usize::from(length).checked_sub(5) else {
         return Err(protocol_error("a length under five"));
-    }
-    if CRC_16_DNP.checksum(&header[..8]) != u16::from_le_bytes([header[8], header[9]]) {
+    };
+    if CRC_16_DNP.checksum(&header[..8]) != u16::from_le_bytes([c0, c1]) {
         return Err(protocol_error("a header CRC that does not check"));
     }
-    let mut user_data = Vec::with_capacity(length - 5);
-    let mut remaining = length - 5;
+    let mut user_data = Vec::with_capacity(remaining);
+    let mut buffer = [0u8; BLOCK + 2];
     while remaining > 0 {
-        let take = remaining.min(16);
-        let mut block = vec![0u8; take + 2];
+        let take = remaining.min(BLOCK);
+        let Some(block) = buffer.get_mut(..take.saturating_add(2)) else {
+            return Err(protocol_error("a data block over sixteen bytes"));
+        };
         reader
-            .read_exact(&mut block)
+            .read_exact(block)
             .map_err(|e| classify("reading a data block", &e))?;
-        let check = u16::from_le_bytes([block[take], block[take + 1]]);
-        if CRC_16_DNP.checksum(&block[..take]) != check {
+        let Some((data, &check)) = block.split_last_chunk::<2>() else {
+            return Err(protocol_error("a data block without its CRC"));
+        };
+        if CRC_16_DNP.checksum(data) != u16::from_le_bytes(check) {
             return Err(protocol_error("a block CRC that does not check"));
         }
-        user_data.extend_from_slice(&block[..take]);
-        remaining -= take;
+        user_data.extend_from_slice(data);
+        // Exact: what is taken is at most what remains.
+        remaining = remaining.saturating_sub(take);
     }
     Ok(Some(Frame {
-        control: header[3],
-        destination: u16::from_le_bytes([header[4], header[5]]),
-        source: u16::from_le_bytes([header[6], header[7]]),
+        control,
+        destination: u16::from_le_bytes([d0, d1]),
+        source: u16::from_le_bytes([o0, o1]),
         user_data,
     }))
 }
@@ -198,13 +223,10 @@ pub fn segments(fragment: &[u8], sequence: u8) -> Vec<Vec<u8>> {
         .map(|(i, piece)| {
             let header = Segment {
                 first: i == 0,
-                last: i + 1 == count,
+                last: i.checked_add(1) == Some(count),
                 sequence: next_sequence(sequence, i),
             };
-            let mut out = Vec::with_capacity(piece.len() + 1);
-            out.push(header.header());
-            out.extend_from_slice(piece);
-            out
+            [[header.header()].as_slice(), piece].concat()
         })
         .collect()
 }
@@ -214,11 +236,16 @@ pub fn segments(fragment: &[u8], sequence: u8) -> Vec<Vec<u8>> {
 /// 256th segment and closed every fragment over 63 750 bytes.
 #[must_use]
 pub fn next_sequence(sequence: u8, steps: usize) -> u8 {
-    u8::try_from((usize::from(sequence) + steps) % 64).unwrap_or(0)
+    // The count's low six bits are its remainder by 64; a byte wraps at
+    // 256, a multiple of 64, so the sum's six bits wrap as they should.
+    let steps = steps.to_le_bytes()[0] & 0x3f;
+    sequence.wrapping_add(steps) & 0x3f
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -241,12 +268,12 @@ mod tests {
         assert_eq!(back, frame);
         let empty = Frame {
             user_data: Vec::new(),
-            ..frame.clone()
+            ..frame
         };
         let bytes = encode(&empty).expect("encode");
         assert_eq!(bytes.len(), 10);
         assert_eq!(read(&mut bytes.as_slice()).expect("read"), Some(empty));
-        assert!(read(&mut &[][..]).expect("closed").is_none());
+        assert_matches!(read(&mut &[][..]).expect("closed"), None);
     }
 
     #[test]
@@ -259,19 +286,19 @@ mod tests {
         };
         let mut bytes = encode(&frame).expect("encode");
         bytes[12] ^= 0xff;
-        assert!(read(&mut bytes.as_slice()).is_err(), "block CRC");
+        assert_matches!(read(&mut bytes.as_slice()), Err(_), "block CRC");
         let mut bytes = encode(&frame).expect("encode");
         bytes[8] ^= 0xff;
-        assert!(read(&mut bytes.as_slice()).is_err(), "header CRC");
+        assert_matches!(read(&mut bytes.as_slice()), Err(_), "header CRC");
         bytes[0] = 0x06;
-        assert!(read(&mut bytes.as_slice()).is_err(), "start");
-        assert!(read(&mut &bytes[..5]).is_err(), "cut off");
-        assert!(
+        assert_matches!(read(&mut bytes.as_slice()), Err(_), "start");
+        assert_matches!(read(&mut &bytes[..5]), Err(_), "cut off");
+        assert_matches!(
             encode(&Frame {
                 user_data: vec![0; MAX_USER_DATA + 1],
                 ..frame
-            })
-            .is_err()
+            }),
+            Err(_)
         );
         let fragment = vec![7u8; MAX_SEGMENT * 2 + 1];
         let pieces = segments(&fragment, 62);

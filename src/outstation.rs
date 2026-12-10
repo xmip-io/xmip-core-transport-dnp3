@@ -6,7 +6,7 @@ use std::net::{SocketAddr, TcpStream};
 
 use transport::answer::Answer;
 use transport::deadline::Within;
-use transport::error::{Result, classify, protocol_error};
+use transport::error::{Result, protocol_error};
 use transport::serving::{Open, Turn};
 use transport::{Acknowledgement, Arrived, Verdict};
 
@@ -32,6 +32,7 @@ pub struct Fragment {
 }
 
 /// The outstation's side of one connection, each read within its turn.
+#[derive(Debug)]
 pub struct Outstation {
     stream: Within,
     peer: SocketAddr,
@@ -104,7 +105,7 @@ impl Outstation {
             if confirmed {
                 write_link(&mut self.stream, &frame, CONTROL_ACK)?;
             }
-            expected = Some((segment.sequence + 1) & 0x3f);
+            expected = Some(segment.sequence.wrapping_add(1) & 0x3f);
         }
     }
 
@@ -124,16 +125,16 @@ impl Outstation {
         let acknowledgement = if fragment.confirm.is_some() {
             // Let go without a verdict, the connection is shut.
             let held = Answer::held(self.stream.socket())?;
-            let answered = fragment.clone();
+            let confirm = fragment.confirm;
             Acknowledgement::deferred(move |verdict| {
-                held.with(|stream| answer(stream, &answered, verdict))
+                held.with(|stream| answer(stream, confirm, verdict))
             })
         } else {
             Acknowledgement::at_most_once(AT_MOST_ONCE)
         };
         Ok(Some(
             Arrived::whole(fragment.origin_uri, fragment.bytes, acknowledgement)
-                .from_peer(self.peer),
+                .observing_peer(self.peer),
         ))
     }
 
@@ -150,7 +151,7 @@ impl Outstation {
     /// # Errors
     /// Where the master went away before the answer.
     pub fn answer(&mut self, fragment: &Fragment, verdict: Verdict) -> Result<()> {
-        answer(&mut self.stream, fragment, verdict)
+        answer(&mut self.stream, fragment.confirm, verdict)
     }
 }
 
@@ -160,8 +161,9 @@ impl Open for Outstation {
     }
 }
 
-fn answer(stream: &mut impl Write, fragment: &Fragment, verdict: Verdict) -> Result<()> {
-    let Some((master, outstation)) = fragment.confirm else {
+/// Answer as `verdict` says, where a master waits at `confirm`.
+fn answer(stream: &mut impl Write, confirm: Option<(u16, u16)>, verdict: Verdict) -> Result<()> {
+    let Some((master, outstation)) = confirm else {
         return Ok(());
     };
     let control = match verdict {
@@ -175,7 +177,7 @@ fn answer(stream: &mut impl Write, fragment: &Fragment, verdict: Verdict) -> Res
         source: outstation,
         user_data: Vec::new(),
     };
-    write_frame(stream, &reply)
+    link::write(stream, &reply)
 }
 
 /// Answer the primary `frame` with the secondary `control`.
@@ -186,14 +188,5 @@ fn write_link(stream: &mut impl Write, frame: &Frame, control: u8) -> Result<()>
         source: frame.destination,
         user_data: Vec::new(),
     };
-    write_frame(stream, &reply)
-}
-
-fn write_frame(stream: &mut impl Write, frame: &Frame) -> Result<()> {
-    stream
-        .write_all(&link::encode(frame)?)
-        .map_err(|e| classify("writing the link answer", &e))?;
-    stream
-        .flush()
-        .map_err(|e| classify("flushing the link answer", &e))
+    link::write(stream, &reply)
 }

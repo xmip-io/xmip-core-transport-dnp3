@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "reads DNP3 a Party sent: a length or offset that does not fit is refused, never \
+                  a panic; the tests index bytes they wrote themselves"
+    )
+)]
 
 //! Streams that arrive as DNP3 application fragments. One fragment is one
 //! Stream: the link frames and transport segments that carried it are the
@@ -63,7 +72,7 @@ use transport::Pool;
 #[cfg(feature = "default")]
 use transport::deadline::Within;
 #[cfg(feature = "default")]
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, fitting, protocol_error};
 #[cfg(feature = "default")]
 use transport::listening::{Accepting, Listening};
 #[cfg(feature = "default")]
@@ -73,12 +82,12 @@ use transport::serving::Serving;
 #[cfg(feature = "default")]
 use transport::socket;
 #[cfg(feature = "default")]
-use transport::{Arrived, Configured, Directions, Taken, Transport};
+use transport::{Arrived, Configured, Directions, Taken, Transport, configured::Keeping};
 #[cfg(feature = "default")]
 use xcore::settings::{Read, Settings};
 
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Dnp3Transport {
     bind: String,
     source: u16,
@@ -160,8 +169,8 @@ impl Transport for Dnp3Transport {
     /// The next fragment from whichever master sends first, on the listener
     /// its open bound and kept, whole. A master that sent it
     /// confirmed waits for the link's answer until the receive cycle has
-    /// ended: ACK on accepted, NACK on refused. One sent unconfirmed is
-    /// at-most-once ([`outstation::AT_MOST_ONCE`]).
+    /// ended: ACK on accepted, `NOT_SUPPORTED` on refused, NACK on failed.
+    /// One sent unconfirmed is at-most-once ([`outstation::AT_MOST_ONCE`]).
     fn receive_up_to(&self, _most: usize) -> Result<Vec<Arrived>> {
         let arrived = self.receiving.next(
             self.timeout,
@@ -199,30 +208,22 @@ impl Configured for Dnp3Transport {
 
     fn configured(address: &str, settings: &Read) -> Result<Self> {
         // An outstation reads no link address: it takes what a master sends.
-        let link = |name: &str| {
-            u16::try_from(settings.optional_integer(name).unwrap_or_default())
-                .map_err(|_| protocol_error(format!("a {name} link address over 16 bits")))
+        let link = |name: &str| -> Result<u16> {
+            fitting(
+                settings.optional_integer(name).unwrap_or_default(),
+                format_args!("a {name} link address over 16 bits"),
+            )
         };
         Ok(Self::new(address, link("source")?, link("destination")?))
     }
 
-    /// Each master's turn on a Receive Location taking at most `turn`.
-    fn turning_within(mut self, turn: Duration) -> Self {
-        self.receiving = self.receiving.turning_within(turn);
-        self
-    }
-
-    /// Each callers turn on a Receive Location counted on clock.
-    fn timed_by(mut self, clock: &std::sync::Arc<dyn xcore::Clock>) -> Self {
-        self.receiving = self.receiving.timed_by(clock);
-        self
-    }
-
     /// The listener every receive takes from, bound where a Receive
-    /// Location listens for masters.
-    fn listening(&self) -> Result<Option<&str>> {
-        self.receiving.bound(|| self.bind()).map(Some)
-    }
+    /// Location listens for masters, and each master's turn on it.
+    const KEPT: Option<Keeping<Self>> = Some(Keeping {
+        kept: |me| &me.receiving,
+        kept_mut: |me| &mut me.receiving,
+        bind: Self::bind,
+    });
 }
 
 #[cfg(feature = "default")]
@@ -269,6 +270,7 @@ impl Loopback for Dnp3Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use std::io::Write;
     use std::net::TcpStream;
     use transport::payload::edge_payloads;
@@ -408,7 +410,10 @@ mod tests {
         let master = Dnp3Transport::open("0.0.0.0:0", Applies::Send, &given).expect("master");
         assert_eq!((master.source, master.destination), (1, 1024));
         assert_eq!(master.timeout, Some(Duration::from_secs(2)));
-        assert!(Dnp3Transport::open("0.0.0.0:20000", Applies::Receive, &[]).is_ok());
+        assert_matches!(
+            Dnp3Transport::open("0.0.0.0:20000", Applies::Receive, &[]),
+            Ok(_)
+        );
         let given = [("source".to_string(), Given::Integer(1))];
         let Err(refused) = Dnp3Transport::open("0.0.0.0:0", Applies::Send, &given) else {
             panic!("destination is required on a Send Location");
@@ -440,8 +445,8 @@ mod tests {
             loopback.round(b"").expect("one empty segment").bytes,
             [] as [u8; 0]
         );
-        assert!(loopback.ceiling().is_none());
-        assert!(loopback.refuses(&long).is_none());
+        assert_matches!(loopback.ceiling(), None);
+        assert_matches!(loopback.refuses(&long), None);
     }
 
     #[test]
@@ -480,7 +485,7 @@ mod tests {
         assert!(big.origin_uri.ends_with("&seq=1"));
         let empty = accepted(&mut outstation).expect("empty");
         assert_eq!(empty.bytes, [] as [u8; 0]);
-        assert!(accepted(&mut outstation).is_none(), "closed");
+        assert_matches!(accepted(&mut outstation), None, "closed");
         master.join().expect("thread").expect("mastering");
     }
 
