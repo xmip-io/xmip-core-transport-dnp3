@@ -72,7 +72,7 @@ use transport::Pool;
 #[cfg(feature = "default")]
 use transport::deadline::Within;
 #[cfg(feature = "default")]
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, fitting, protocol_error};
 #[cfg(feature = "default")]
 use transport::listening::{Accepting, Listening};
 #[cfg(feature = "default")]
@@ -208,14 +208,11 @@ impl Configured for Dnp3Transport {
 
     fn configured(address: &str, settings: &Read) -> Result<Self> {
         // An outstation reads no link address: it takes what a master sends.
-        #[expect(
-            clippy::map_err_ignore,
-            reason = "a TryFromIntError says only that the number did not fit, which the \
-                      message says"
-        )]
-        let link = |name: &str| {
-            u16::try_from(settings.optional_integer(name).unwrap_or_default())
-                .map_err(|_| protocol_error(format!("a {name} link address over 16 bits")))
+        let link = |name: &str| -> Result<u16> {
+            fitting(
+                settings.optional_integer(name).unwrap_or_default(),
+                format_args!("a {name} link address over 16 bits"),
+            )
         };
         Ok(Self::new(address, link("source")?, link("destination")?))
     }
