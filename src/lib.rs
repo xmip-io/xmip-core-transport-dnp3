@@ -184,6 +184,10 @@ impl Transport for Dnp3Transport {
         transport::Sending::Gathered("one DNP3 application fragment carries the whole body")
     }
 
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole("one DNP3 application fragment carries the whole body")
+    }
+
     /// One fragment on the connection kept to the outstation at `target`,
     /// or on a new one whose link states are reset first. A NACK or a
     /// `NOT_SUPPORTED` fails the send and keeps the connection.
