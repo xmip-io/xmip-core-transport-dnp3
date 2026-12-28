@@ -514,6 +514,27 @@ mod tests {
     }
 
     #[test]
+    fn a_fragment_that_never_ends_is_refused_at_the_ceiling() {
+        let far_end = outstation();
+        let (listener, address) = far_end.bind().expect("binding");
+        let master = std::thread::spawn(move || {
+            Dnp3Transport::new("127.0.0.1:0", 1, 1024)
+                .timing_out_after(Duration::from_secs(2))
+                .connect(&address)?
+                .send_fragment(&[7; 1000])
+        });
+        let mut outstation = far_end.accept_one(&listener).expect("accepting");
+        let refused = outstation
+            .fragment_within(600)
+            .expect_err("over the ceiling before its last segment");
+        assert!(refused.message.contains("over the 600"), "{refused}");
+        assert!(!refused.retryable, "{refused}");
+        drop(outstation);
+        // How the master takes the closed connection is not what is tested.
+        drop(master.join().expect("thread"));
+    }
+
+    #[test]
     fn the_transport_trait_receives_and_sends() {
         let far_end = outstation();
         let (listener, address) = far_end.bind().expect("binding");

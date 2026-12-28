@@ -4,6 +4,7 @@
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 
+use net::{MAX_BODY, ceiling};
 use transport::answer::Answer;
 use transport::deadline::Within;
 use transport::error::{Result, protocol_error};
@@ -51,9 +52,15 @@ impl Outstation {
     /// the last confirmed segment waits for [`Outstation::answer`].
     ///
     /// # Errors
-    /// Where the connection broke, a segment came out of sequence, or a
-    /// fragment began without its first segment.
+    /// Where the connection broke, a segment came out of sequence, a
+    /// fragment began without its first segment, or it is over
+    /// [`MAX_BODY`].
     pub fn next_fragment(&mut self) -> Result<Option<Fragment>> {
+        self.fragment_within(MAX_BODY)
+    }
+
+    /// [`Outstation::next_fragment`], under `most` bytes.
+    pub(crate) fn fragment_within(&mut self, most: usize) -> Result<Option<Fragment>> {
         let mut fragment = Vec::new();
         let mut expected: Option<u8> = None;
         let mut origin = String::new();
@@ -93,6 +100,8 @@ impl Outstation {
                     )));
                 }
             }
+            let gathered = fragment.len().saturating_add(data.len());
+            ceiling::within(gathered, most, "Xmip reads in one DNP3 fragment")?;
             fragment.extend_from_slice(data);
             let confirmed = function == Function::Confirmed;
             if segment.last {

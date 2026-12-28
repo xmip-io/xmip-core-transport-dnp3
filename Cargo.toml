@@ -21,11 +21,13 @@ transport = { workspace = true }
 xcore = { workspace = true }
 # The estate's encoding primitives: the link layer's CRC-16/DNP.
 codec = { workspace = true, optional = true }
+# The most one fragment is gathered to (`net::MAX_BODY`, `net::ceiling`).
+net = { workspace = true, optional = true }
 
 [features]
 # The code and its declaration: the transport guide's "The declaration",
 # module/core/capability/transport/doc/adding-a-transport.md.
-default = ["declaration", "dep:codec"]
+default = ["declaration", "dep:codec", "dep:net"]
 # The declaration alone.
 declaration = []
 
